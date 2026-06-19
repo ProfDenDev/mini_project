@@ -1,8 +1,5 @@
-
 """
 PInput Enhanced - аналог Punto Switcher для Windows
-Поддержка русского, украинского, английского языков
-Автоматическое переключение раскладки + по выделению
 """
 
 import sys
@@ -12,369 +9,532 @@ import time
 import json
 import os
 import winsound
-from collections import deque
 
-# Библиотеки для GUI и хуков
 import wx
 import wx.adv
-from pynput import keyboard
+from pynput import keyboard, mouse
 
-# Для работы с буфером обмена и окнами
 import win32clipboard
 import win32gui
 import win32con
 import win32api
-from win32gui import GetWindowText, GetClassName
 
-# ========== 1. Проверка единственного экземпляра (мьютекс) ==========
+# ========== 1. Проверка мьютекса ==========
 MUTEX_NAME = "Global\\PInput_Enhanced_Instance_{F7A8B4C1-2D3E-4F5A-9B6C-7D8E9F0A1B2C}"
 mutex_handle = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
-if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-    if mutex_handle:
-        ctypes.windll.kernel32.CloseHandle(mutex_handle)
-    sys.exit(0)  # Выход, если уже запущен
+if ctypes.windll.kernel32.GetLastError() == 183:
+    if mutex_handle: ctypes.windll.kernel32.CloseHandle(mutex_handle)
+    sys.exit(0)
 
-# ========== 2. Конфигурация и настройки ==========
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pinput_config.json")
-DEFAULT_CONFIG = {
-    "sound": "Системный (умолч.)",   # Выбранный звук (ключ из SOUNDS)
-    "auto_switch": True,             # Автоматически переключать при наборе
-    "hotkey": "<ctrl>+<shift>+x"     # Горячая клавиша для выделенного текста
-}
+# ========== 2. НАДЕЖНЫЙ ВВОД (SendInput) ==========
+# Структуры C++ для прямой работы с ядром Windows (без багов с кодировкой)
+PUL = ctypes.POINTER(ctypes.c_ulong)
 
-# Доступные звуки (системные алиасы)
-SOUNDS = {
-    "off": None,
-    "Системный (умолч.)": "SystemDefault",
-    "Уведомление": "SystemAsterisk",
-    "Предупреждение": "SystemExclamation",
-    "Ошибка": "SystemHand",
-    "Вопрос": "SystemQuestion",
-}
+class KeyBdInput(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", PUL)]
+
+class HardwareInput(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.c_ulong),
+                ("wParamL", ctypes.c_short),
+                ("wParamH", ctypes.c_ushort)]
+
+class MouseInput(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long),
+                ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", PUL)]
+
+class Input_I(ctypes.Union):
+    _fields_ = [("ki", KeyBdInput),
+                ("mi", MouseInput),
+                ("hi", HardwareInput)]
+
+class Input(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong),
+                ("ii", Input_I)]
+
+def send_backspaces(count):
+    """Мгновенно стирает текст без задержек"""
+    inputs = (Input * (count * 2))()
+    for i in range(count):
+        inputs[i*2].type = 1
+        inputs[i*2].ii.ki.wVk = win32con.VK_BACK
+        inputs[i*2].ii.ki.dwFlags = 0
+
+        inputs[i*2+1].type = 1
+        inputs[i*2+1].ii.ki.wVk = win32con.VK_BACK
+        inputs[i*2+1].ii.ki.dwFlags = 0x0002 # KEYUP
+    ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(inputs), ctypes.sizeof(Input))
+
+def send_unicode_string(text):
+    """Надежная печать юникода (никаких кракозябр)"""
+    inputs = (Input * (len(text) * 2))()
+    for i, char in enumerate(text):
+        inputs[i*2].type = 1
+        inputs[i*2].ii.ki.wVk = 0
+        inputs[i*2].ii.ki.wScan = ord(char)
+        inputs[i*2].ii.ki.dwFlags = 0x0004 # KEYEVENTF_UNICODE
+
+        inputs[i*2+1].type = 1
+        inputs[i*2+1].ii.ki.wVk = 0
+        inputs[i*2+1].ii.ki.wScan = ord(char)
+        inputs[i*2+1].ii.ki.dwFlags = 0x0004 | 0x0002 # KEYUP
+    ctypes.windll.user32.SendInput(len(inputs), ctypes.byref(inputs), ctypes.sizeof(Input))
+
+
+# ========== 3. Конфигурация ==========
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "PInput_config.json")
+DEFAULT_CONFIG = {"sound": "Системный (умолч.)", "auto_switch": True}
+SOUNDS = {"off": None, "Системный (умолч.)": "SystemDefault", "Уведомление": "SystemAsterisk"}
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-                for key in DEFAULT_CONFIG:
-                    if key not in config:
-                        config[key] = DEFAULT_CONFIG[key]
-                return config
-        except:
-            return DEFAULT_CONFIG.copy()
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f: return json.load(f)
+        except: pass
     return DEFAULT_CONFIG.copy()
 
 def save_config(config):
     try:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=4)
-    except:
-        pass
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f: json.dump(config, f)
+    except: pass
 
-# Глобальные переменные
 config = load_config()
 auto_switch_enabled = config.get("auto_switch", True)
 
-# ========== 3. Звуковое сопровождение ==========
 def play_switch_sound():
-    """Воспроизводит выбранный системный звук (если не off)"""
-    sound_name = config.get("sound", "Системный (умолч.)")
-    if sound_name == "off":
-        return
-    sound_alias = SOUNDS.get(sound_name)
-    if sound_alias:
-        try:
-            winsound.PlaySound(sound_alias, winsound.SND_ALIAS | winsound.SND_ASYNC)
-        except:
-            pass
+    snd = SOUNDS.get(config.get("sound", "Системный (умолч.)"))
+    if snd:
+        try: winsound.PlaySound(snd, winsound.SND_ALIAS | winsound.SND_ASYNC)
+        except: pass
 
-# ========== 4. Таблицы перекодировки (RU, UA, EN) ==========
-# Раскладки должны быть строго в одном порядке символов
+# ========== 4. Словари ==========
 ENG = '`1234567890-=qwertyuiop[]asdfghjkl;\'\\zxcvbnm,./~!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:"|ZXCVBNM<>?'
 RUS = 'ё1234567890-=йцукенгшщзхъфывапролджэ\\ячсмитьбю.Ё!"№;%:?*()_+ЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭ/ЯЧСМИТЬБЮ,'
 UKR = '`1234567890-=йцукенгшщзхїфівапролджєґячсмитьбю.~!@#$%^&*()_+ЙЦУКЕНГШЩЗХЇФІВАПРОЛДЖЄҐЯЧСМИТЬБЮ,'
 
-# Словари для быстрого преобразования (символ -> символ)
 ru_to_en = {RUS[i]: ENG[i] for i in range(len(RUS))}
 en_to_ru = {ENG[i]: RUS[i] for i in range(len(ENG))}
 uk_to_en = {UKR[i]: ENG[i] for i in range(len(UKR))}
 en_to_uk = {ENG[i]: UKR[i] for i in range(len(ENG))}
 
-# Объединяем для определения языка
 all_rus = set(RUS)
 all_ukr = set(UKR)
 all_eng = set(ENG)
 
 def detect_language(text):
-    """Определяет, на каком языке написан текст (по первому буквенному символу)"""
     for ch in text:
-        if ch in all_rus:
-            return 'ru'
-        if ch in all_ukr:
-            return 'uk'
-        if ch in all_eng:
-            return 'en'
-    return 'en'  # по умолчанию
+        if ch in all_rus: return 'ru'
+        if ch in all_ukr: return 'uk'
+        if ch in all_eng: return 'en'
+    return 'en'
 
 def convert_text(text, from_lang, to_lang):
-    """Преобразует текст из одной раскладки в другую"""
-    if from_lang == 'ru' and to_lang == 'en':
-        return ''.join(ru_to_en.get(ch, ch) for ch in text)
-    elif from_lang == 'en' and to_lang == 'ru':
-        return ''.join(en_to_ru.get(ch, ch) for ch in text)
-    elif from_lang == 'uk' and to_lang == 'en':
-        return ''.join(uk_to_en.get(ch, ch) for ch in text)
-    elif from_lang == 'en' and to_lang == 'uk':
-        return ''.join(en_to_uk.get(ch, ch) for ch in text)
-    else:
-        return text
+    if from_lang == 'ru' and to_lang == 'en': return ''.join(ru_to_en.get(ch, ch) for ch in text)
+    elif from_lang == 'en' and to_lang == 'ru': return ''.join(en_to_ru.get(ch, ch) for ch in text)
+    elif from_lang == 'uk' and to_lang == 'en': return ''.join(uk_to_en.get(ch, ch) for ch in text)
+    elif from_lang == 'en' and to_lang == 'uk': return ''.join(en_to_uk.get(ch, ch) for ch in text)
+    return text
 
-# ========== 5. Работа с буфером обмена (с сохранением) ==========
+def is_password_field(hwnd):
+    try:
+        class_name = win32gui.GetClassName(hwnd)
+        if class_name in ("Edit", "RichEdit20W", "WindowsForms10.EDIT.app.0...."):
+            return (win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.ES_PASSWORD) != 0
+    except: pass
+    return False
+
+# ========== 5. Буфер обмена ==========
 def get_clipboard_text():
-    """Получить текст из буфера обмена"""
     try:
         win32clipboard.OpenClipboard()
         data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
         win32clipboard.CloseClipboard()
         return data
-    except:
-        return ""
+    except: return ""
 
 def set_clipboard_text(text):
-    """Установить текст в буфер обмена"""
     try:
         win32clipboard.OpenClipboard()
         win32clipboard.EmptyClipboard()
         win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
         win32clipboard.CloseClipboard()
-    except:
-        pass
+    except: pass
 
 def replace_selected_text(new_text):
-    """
-    Заменяет выделенный текст в активном окне.
-    Сохраняет исходный буфер обмена.
-    """
-    # Сохраняем текущее содержимое буфера
     old_clipboard = get_clipboard_text()
-    # Копируем новый текст в буфер
     set_clipboard_text(new_text)
-    # Эмулируем Ctrl+V (вставка)
-    ctrl_v()
-    # Восстанавливаем старый буфер
-    set_clipboard_text(old_clipboard)
-
-def ctrl_v():
-    """Имитирует нажатие Ctrl+V"""
+    time.sleep(0.02)
     win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
     win32api.keybd_event(ord('V'), 0, 0, 0)
-    time.sleep(0.02)
+    time.sleep(0.05)
     win32api.keybd_event(ord('V'), 0, win32con.KEYEVENTF_KEYUP, 0)
     win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+    time.sleep(0.05)
+    set_clipboard_text(old_clipboard)
 
-# ========== 6. Определение поля пароля ==========
-def is_password_field(hwnd):
-    """Проверяет, является ли текущий элемент управления полем ввода пароля"""
-    try:
-        class_name = GetClassName(hwnd)
-        if class_name in ("Edit", "RichEdit20W", "WindowsForms10.EDIT.app.0...."):
-            style = win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE)
-            return (style & win32con.ES_PASSWORD) != 0
-        # Дополнительная проверка для веб-полей (Chrome, Firefox)
-        # Упрощённо: проверяем, не содержит ли класс "Chrome" или "Mozilla"
-        if "Chrome" in class_name or "Mozilla" in class_name:
-            # В браузерах сложно определить пароль, но можно пропустить
-            # Для простоты считаем, что парольные поля не обрабатываем
-            return True  # пропускаем автоисправление в браузерах
-    except:
-        pass
-    return False
 
-# ========== 7. Логика автоматического переключения при наборе ==========
+# ========== 6. Буфер ввода ==========
 class InputBuffer:
-    """Собирает набираемое слово и исправляет его при завершении"""
     def __init__(self):
         self.word = []
-        self.last_key_time = 0
-        self.timer = None
 
     def add_char(self, ch):
+        if len(self.word) > 50: self.reset()
         self.word.append(ch)
 
     def reset(self):
         self.word = []
 
-    def get_word(self):
-        return ''.join(self.word)
+    def get_text_and_spaces(self):
+        """Разделяет буфер на само слово и прилипшие пробелы/табы"""
+        word_str = ''.join(self.word)
+        spaces = ""
+        while word_str and word_str[-1] in (' ', '\t'):
+            spaces = word_str[-1] + spaces
+            word_str = word_str[:-1]
+        return word_str, spaces
 
-    def check_and_fix(self):
-        """Вызывается при завершении слова (пробел, enter, tab)"""
-        if not auto_switch_enabled:
-            self.reset()
-            return
-        word_str = self.get_word()
-        if len(word_str) < 2:
-            self.reset()
-            return
-        # Определяем язык слова
-        lang = detect_language(word_str)
-        # Если слово написано в одной раскладке, но может быть осмысленным в другой?
-        # Для простоты: если все символы из одной раскладки, пробуем переключить
-        if lang == 'ru':
-            converted = convert_text(word_str, 'ru', 'en')
-        elif lang == 'uk':
-            converted = convert_text(word_str, 'uk', 'en')
-        elif lang == 'en':
-            # Пробуем русский, потом украинский
-            converted_ru = convert_text(word_str, 'en', 'ru')
-            converted_uk = convert_text(word_str, 'en', 'uk')
-            # Выбираем тот, который кажется более реальным (можно по словарю, но для простоты берём русский)
-            converted = converted_ru
-        else:
-            converted = word_str
 
-        if converted != word_str:
-            # Стираем введённое слово (эмуляция backspace)
-            for _ in range(len(word_str)):
-                win32api.keybd_event(win32con.VK_BACK, 0, 0, 0)
-                time.sleep(0.01)
-                win32api.keybd_event(win32con.VK_BACK, 0, win32con.KEYEVENTF_KEYUP, 0)
-            # Печатаем исправленное слово
-            for ch in converted:
-                # Эмуляция ввода символа (упрощённо, через SendInput)
-                # В реальном проекте лучше использовать keybd_event с виртуальными кодами
-                # Но для простоты используем win32api keybd_event с символом через VkKeyScan
-                vk = win32api.VkKeyScan(ch)
-                if vk != -1:
-                    win32api.keybd_event(vk & 0xFF, 0, 0, 0)
-                    win32api.keybd_event(vk & 0xFF, 0, win32con.KEYEVENTF_KEYUP, 0)
-            play_switch_sound()
-        self.reset()
-
-# Глобальный буфер
 input_buffer = InputBuffer()
 
-# ========== 8. Обработка выделенного текста по горячей клавише ==========
-def process_selected_text():
-    """Получает выделенный текст, преобразует раскладку и вставляет обратно"""
-    # Сохраняем текущий буфер обмена
-    old_clipboard = get_clipboard_text()
-    # Копируем выделенный текст (Ctrl+C)
-    win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-    win32api.keybd_event(ord('C'), 0, 0, 0)
-    time.sleep(0.05)
-    win32api.keybd_event(ord('C'), 0, win32con.KEYEVENTF_KEYUP, 0)
-    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
-    # Получаем текст из буфера
-    selected = get_clipboard_text()
-    if selected:
-        lang = detect_language(selected)
-        if lang == 'ru':
-            converted = convert_text(selected, 'ru', 'en')
-        elif lang == 'uk':
-            converted = convert_text(selected, 'uk', 'en')
-        elif lang == 'en':
-            # По умолчанию в русский, можно добавить выбор
-            converted = convert_text(selected, 'en', 'ru')
-        else:
-            converted = selected
-        if converted != selected:
-            replace_selected_text(converted)
-            play_switch_sound()
-    # Восстанавливаем буфер
-    set_clipboard_text(old_clipboard)
 
-# ========== 9. Глобальный хук клавиатуры (pynput) ==========
+# ========== 7. Задачи перевода ==========
+def hybrid_fix_task():
+    """Трехступенчатая логика: Выделение -> Память -> Макрос для слова по центру"""
+    target_hwnd = win32gui.GetForegroundWindow()
+    current_layout = get_current_keyboard_layout(target_hwnd)
+    KeyboardListener.ignore_until = time.time() + 1.0
+
+    old_cb = backup_clipboard()
+    set_text_only("")
+
+    # 1. Пытаемся скопировать текущее выделение (Сценарий А)
+    win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
+    time.sleep(0.02)
+    win32api.keybd_event(win32con.VK_INSERT, 0, 0, 0)
+    time.sleep(0.05)
+    win32api.keybd_event(win32con.VK_INSERT, 0, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+    time.sleep(0.05)
+
+    selected = get_text_only()
+
+    if selected:
+        # [СЦЕНАРИЙ А] Текст был выделен
+        converted, target_layout_code = determine_translation(selected, config['lang_mode'], current_layout)
+        if converted != selected:
+            set_text_only(converted)
+            time.sleep(0.02)
+            try:
+                win32api.PostMessage(target_hwnd, win32con.WM_INPUTLANGCHANGEREQUEST, 0,
+                                     target_layout_code); time.sleep(0.05)
+            except:
+                pass
+
+            win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_INSERT, 0, 0, 0)
+            time.sleep(0.05)
+            win32api.keybd_event(win32con.VK_INSERT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            time.sleep(0.05)
+            play_switch_sound()
+        restore_clipboard(old_cb)
+    else:
+        # Пытаемся взять слово из памяти (Сценарий Б)
+        word_str, trailing_spaces = input_buffer.get_text_and_spaces()
+
+        if len(word_str) > 0:
+            # [СЦЕНАРИЙ Б] Пользователь только что набрал текст
+            converted, target_layout_code = determine_translation(word_str, config['lang_mode'], current_layout)
+            if converted != word_str:
+                total_len = len(word_str) + len(trailing_spaces)
+                send_backspaces(total_len)
+                time.sleep(0.02)
+                try:
+                    win32api.PostMessage(target_hwnd, win32con.WM_INPUTLANGCHANGEREQUEST, 0,
+                                         target_layout_code); time.sleep(0.05)
+                except:
+                    pass
+
+                send_unicode_string(converted + trailing_spaces)
+                play_switch_sound()
+                input_buffer.word = list(converted + trailing_spaces)
+            restore_clipboard(old_cb)
+        else:
+            # [СЦЕНАРИЙ В] Память пуста (Кликнули мышкой в середину слова)
+            # Включаем слепой макрос выделения текущего слова: Ctrl+Left -> Ctrl+Shift+Right
+            win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)  # Зажали Ctrl
+            time.sleep(0.02)
+
+            win32api.keybd_event(win32con.VK_LEFT, 0, 0, 0)  # Прыжок в начало
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_LEFT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            time.sleep(0.02)
+
+            win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)  # Зажали Shift
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_RIGHT, 0, 0, 0)  # Выделение до конца
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_RIGHT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)  # Отпустили Shift
+            time.sleep(0.02)
+
+            # Копируем (Ctrl всё ещё зажат)
+            win32api.keybd_event(win32con.VK_INSERT, 0, 0, 0)
+            time.sleep(0.05)
+            win32api.keybd_event(win32con.VK_INSERT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            time.sleep(0.02)
+
+            win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)  # Отпустили Ctrl
+            time.sleep(0.05)
+
+            macro_selected = get_text_only()
+            if macro_selected:
+                converted, target_layout_code = determine_translation(macro_selected, config['lang_mode'],
+                                                                      current_layout)
+                if converted != macro_selected:
+                    set_text_only(converted)
+                    time.sleep(0.02)
+                    try:
+                        win32api.PostMessage(target_hwnd, win32con.WM_INPUTLANGCHANGEREQUEST, 0,
+                                             target_layout_code); time.sleep(0.05)
+                    except:
+                        pass
+
+                    # Вставляем переведенное
+                    win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
+                    time.sleep(0.02)
+                    win32api.keybd_event(win32con.VK_INSERT, 0, 0, 0)
+                    time.sleep(0.05)
+                    win32api.keybd_event(win32con.VK_INSERT, 0, win32con.KEYEVENTF_KEYUP, 0)
+                    win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
+                    time.sleep(0.05)
+                    play_switch_sound()
+
+            # Нажимаем "Стрелка вправо", чтобы снять выделение и оставить курсор за словом
+            win32api.keybd_event(win32con.VK_RIGHT, 0, 0, 0)
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_RIGHT, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+            restore_clipboard(old_cb)
+
+    input_buffer.reset()
+    KeyboardListener.ignore_until = time.time() + 0.05
+
+
+def process_selected_text():
+    target_hwnd = win32gui.GetForegroundWindow()
+    KeyboardListener.ignore_until = time.time() + 1.0
+
+    old_cb = backup_clipboard()
+    set_text_only("")
+
+    win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
+    time.sleep(0.02)
+    win32api.keybd_event(win32con.VK_INSERT, 0, 0, 0)
+    time.sleep(0.05)
+    win32api.keybd_event(win32con.VK_INSERT, 0, win32con.KEYEVENTF_KEYUP, 0)
+    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+    time.sleep(0.05)
+
+    if win32gui.GetForegroundWindow() != target_hwnd:
+        restore_clipboard(old_cb)
+        KeyboardListener.ignore_until = time.time()
+        return
+
+    selected = get_text_only()
+    if selected:
+        current_layout = get_current_keyboard_layout(target_hwnd)
+        converted, target_layout_code = determine_translation(selected, config['lang_mode'], current_layout)
+
+        if converted != selected:
+            set_text_only(converted)
+            time.sleep(0.02)
+            try:
+                win32api.PostMessage(target_hwnd, win32con.WM_INPUTLANGCHANGEREQUEST, 0,
+                                     target_layout_code); time.sleep(0.05)
+            except:
+                pass
+
+            win32api.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
+            time.sleep(0.02)
+            win32api.keybd_event(win32con.VK_INSERT, 0, 0, 0)
+            time.sleep(0.05)
+            win32api.keybd_event(win32con.VK_INSERT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            win32api.keybd_event(win32con.VK_SHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
+            time.sleep(0.05)
+            play_switch_sound()
+
+    restore_clipboard(old_cb)
+    KeyboardListener.ignore_until = time.time() + 0.05
+
+
+# ========== 8. Глобальный хук ==========
 class KeyboardListener:
+    ignore_until = 0
+    pressed_keys = set()
+    last_hwnd = 0
+
     def __init__(self):
         self.listener = None
+        self.mouse_listener = None
+        self.hk_sel = "X"
+        self.load_hotkeys()
         self.start()
 
+    def load_hotkeys(self):
+        self.hk_sel = config.get("hotkey_selection", "x").upper()
+
+    def on_click(self, x, y, button, pressed):
+        if pressed: input_buffer.reset()
+
     def on_press(self, key):
-        global auto_switch_enabled
-        # Горячая клавиша для выделенного текста (Ctrl+Shift+X)
+        if time.time() < KeyboardListener.ignore_until: return
+
+        current_hwnd = win32gui.GetForegroundWindow()
+        if current_hwnd != self.last_hwnd:
+            input_buffer.reset()
+            self.pressed_keys.clear()
+            self.last_hwnd = current_hwnd
+
         try:
-            if (keyboard.Key.ctrl_l in keyboard.Listener._modifiers or
-                keyboard.Key.ctrl_r in keyboard.Listener._modifiers) and \
-               (keyboard.Key.shift in keyboard.Listener._modifiers) and \
-               hasattr(key, 'char') and key.char == 'X':
-                process_selected_text()
-                return
+            if hasattr(key, 'vk') and key.vk:
+                self.pressed_keys.add(key.vk)
+            elif hasattr(key, 'value') and hasattr(key.value, 'vk'):
+                self.pressed_keys.add(key.value.vk)
         except:
             pass
 
-        # Если автопереключение выключено — не обрабатываем набор
-        if not auto_switch_enabled:
+        if 91 in self.pressed_keys or 92 in self.pressed_keys:
             return
 
-        # Обработка обычных символов для автопереключения
+        is_ctrl = (17 in self.pressed_keys or 162 in self.pressed_keys or 163 in self.pressed_keys)
+        is_shift = (16 in self.pressed_keys or 160 in self.pressed_keys or 161 in self.pressed_keys)
+        is_alt = (18 in self.pressed_keys or 164 in self.pressed_keys or 165 in self.pressed_keys)
+
+        is_sel_letter = hasattr(key, 'char') and key.char and key.char.upper() == self.hk_sel
+
+        is_backslash = False
+        try:
+            if hasattr(key, 'vk') and key.vk == 220:
+                is_backslash = True
+            elif hasattr(key, 'char') and key.char == '\\':
+                is_backslash = True
+        except:
+            pass
+
+        if is_ctrl and is_shift and is_sel_letter:
+            input_buffer.reset()
+            threading.Thread(target=process_selected_text, daemon=True).start()
+            return
+
+        is_scroll_lock = hasattr(key, 'name') and key.name == "scroll_lock"
+        if (is_alt and is_backslash) or is_scroll_lock:
+            if is_scroll_lock:
+                if ctypes.windll.user32.GetKeyState(0x91) & 1:
+                    win32api.keybd_event(0x91, 0, 0, 0)
+                    win32api.keybd_event(0x91, 0, win32con.KEYEVENTF_KEYUP, 0)
+            threading.Thread(target=hybrid_fix_task, daemon=True).start()
+            return
+
+        # СБОР БУКВ С УЧЕТОМ ПРОБЕЛОВ
         if hasattr(key, 'char') and key.char is not None:
-            # Игнорируем, если активное окно — поле пароля
-            hwnd = win32gui.GetForegroundWindow()
-            if is_password_field(hwnd):
-                return
             ch = key.char
-            # Добавляем символ в буфер, если это буква
             if ch.isalpha():
+                # Если перед буквой был пробел - значит началось новое слово. Сбрасываем старое.
+                if input_buffer.word and input_buffer.word[-1] in (' ', '\t'):
+                    input_buffer.reset()
                 input_buffer.add_char(ch)
             else:
-                # Конец слова: пробел, enter, tab
-                if ch in (' ', '\n', '\t'):
-                    input_buffer.check_and_fix()
-                else:
-                    input_buffer.reset()
-        elif key == keyboard.Key.space:
-            input_buffer.check_and_fix()
+                # Точки, запятые и т.д. сбрасывают слово
+                input_buffer.reset()
+        elif key in (keyboard.Key.space, keyboard.Key.tab):
+            # Пробелы и табы ПРОСТО ДОБАВЛЯЕМ (не сбрасываем)
+            if input_buffer.word:
+                input_buffer.add_char(' ' if key == keyboard.Key.space else '\t')
         elif key == keyboard.Key.enter:
-            input_buffer.check_and_fix()
-        elif key == keyboard.Key.tab:
-            input_buffer.check_and_fix()
-        else:
-            # Другие клавиши (управляющие) сбрасывают буфер
             input_buffer.reset()
+        elif key == keyboard.Key.backspace:
+            if input_buffer.word: input_buffer.word.pop()
+        else:
+            if key not in (
+            keyboard.Key.ctrl_l, keyboard.Key.ctrl_r, keyboard.Key.shift, keyboard.Key.shift_r, keyboard.Key.alt_l,
+            keyboard.Key.alt_r):
+                input_buffer.reset()
+
+    def on_release(self, key):
+        try:
+            if hasattr(key, 'vk') and key.vk:
+                self.pressed_keys.discard(key.vk)
+            elif hasattr(key, 'value') and hasattr(key.value, 'vk'):
+                self.pressed_keys.discard(key.value.vk)
+        except:
+            pass
 
     def start(self):
-        self.listener = keyboard.Listener(on_press=self.on_press)
+        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
         self.listener.daemon = True
         self.listener.start()
+        self.mouse_listener = mouse.Listener(on_click=self.on_click)
+        self.mouse_listener.daemon = True
+        self.mouse_listener.start()
 
-# ========== 10. GUI: иконка в трее и меню ==========
+
+# ========== 9. GUI ==========
 class PInputTrayIcon(wx.adv.TaskBarIcon):
     def __init__(self):
         super(PInputTrayIcon, self).__init__()
         self.set_icon()
         self.Bind(wx.adv.EVT_TASKBAR_LEFT_DOWN, self.on_left_click)
-        self.Bind(wx.EVT_MENU, self.on_exit, id=1)
-        self.Bind(wx.EVT_MENU, self.toggle_auto_switch, id=2)
-        # Привязываем события для пунктов звука (будут созданы динамически)
-        self.sound_menu_items = {}
 
     def set_icon(self):
-        """Устанавливаем иконку (можно заменить на свою)"""
-        # Создаём простую иконку из ресурсов wx (или загружаем из файла)
+        bmp = wx.Bitmap(16, 16)
+        dc = wx.MemoryDC(bmp)
+        if hasattr(dc, "SetGraphicsContext"):
+            gc = dc.GetGraphicsContext()
+            if gc: gc.SetAntialiasMode(wx.ANTIALIAS_NONE)
+
+        dc.SetBackground(wx.Brush(wx.Colour(240, 240, 240)))
+        dc.Clear()
+        dc.SetPen(wx.Pen(wx.Colour(40, 50, 70), 1))
+        dc.SetBrush(wx.Brush(wx.Colour(40, 150, 250)))
+        dc.DrawRoundedRectangle(0, 0, 16, 16, 2)
+
+        font = wx.Font(8, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD, False, "Arial")
+        dc.SetFont(font)
+        dc.SetTextForeground(wx.Colour(255, 255, 255))
+        dc.DrawText("P", 4, 2)
+        dc.SelectObject(wx.NullBitmap)
+
         icon = wx.Icon()
-        icon.CopyFromBitmap(wx.Bitmap(16, 16))
+        icon.CopyFromBitmap(bmp)
         self.SetIcon(icon, "PInput Enhanced")
 
     def CreatePopupMenu(self):
         menu = wx.Menu()
-        # Пункт "Автопереключение" (галочка)
         auto_item = menu.Append(2, "Автоматическое переключение", kind=wx.ITEM_CHECK)
         auto_item.Check(auto_switch_enabled)
         self.Bind(wx.EVT_MENU, self.toggle_auto_switch, auto_item)
 
-        # Подменю "Звук"
         sound_menu = wx.Menu()
-        for sound_name in SOUNDS:
-            item = sound_menu.Append(wx.ID_ANY, sound_name, kind=wx.ITEM_RADIO)
-            self.Bind(wx.EVT_MENU, lambda evt, name=sound_name: self.set_sound(name), item)
-            if config.get("sound") == sound_name:
-                item.Check()
+        for snd in SOUNDS:
+            item = sound_menu.Append(wx.ID_ANY, snd, kind=wx.ITEM_RADIO)
+            self.Bind(wx.EVT_MENU, lambda evt, name=snd: self.set_sound(name), item)
+            if config.get("sound") == snd: item.Check()
         menu.AppendSubMenu(sound_menu, "Звук")
 
         menu.AppendSeparator()
         menu.Append(1, "Выход")
+        self.Bind(wx.EVT_MENU, self.on_exit, id=1)
         return menu
 
     def toggle_auto_switch(self, event):
@@ -382,38 +542,27 @@ class PInputTrayIcon(wx.adv.TaskBarIcon):
         auto_switch_enabled = not auto_switch_enabled
         config['auto_switch'] = auto_switch_enabled
         save_config(config)
-        # Обновляем вид пункта меню
-        # (при следующем открытии меню статус обновится автоматически)
 
-    def set_sound(self, sound_name):
-        config['sound'] = sound_name
+    def set_sound(self, snd):
+        config['sound'] = snd
         save_config(config)
-        # Воспроизводим для обратной связи
         play_switch_sound()
 
-    def on_left_click(self, event):
-        """Левый клик — ничего не делаем (можно открыть меню)"""
-        pass
+    def on_left_click(self, event): pass
 
     def on_exit(self, event):
         wx.CallAfter(self.Destroy)
         wx.Exit()
-        # Также завершаем основной цикл
         sys.exit(0)
 
-# ========== 11. Запуск приложения ==========
 class PInputApp(wx.App):
     def OnInit(self):
-        # Создаём иконку в трее
         self.tray_icon = PInputTrayIcon()
-        # Запускаем слушатель клавиатуры в отдельном потоке
         self.listener = KeyboardListener()
         return True
 
     def OnExit(self):
-        # Освобождаем мьютекс при выходе
-        if mutex_handle:
-            ctypes.windll.kernel32.CloseHandle(mutex_handle)
+        if mutex_handle: ctypes.windll.kernel32.CloseHandle(mutex_handle)
         return 0
 
 if __name__ == "__main__":
