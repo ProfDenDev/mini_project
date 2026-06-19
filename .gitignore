@@ -33,3 +33,4 @@ build/
 data/
 
 *.db
+/PInput/PInput_config.json
